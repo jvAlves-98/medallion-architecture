@@ -1,0 +1,65 @@
+version: 2
+
+models:
+  - name: dim_date
+    description: Calendar, one row per day between the first and last order.
+    columns:
+      - name: date_key
+        data_tests: [unique, not_null]
+
+  - name: dim_customer
+    description: Customers, SCD type 2, plus an 'unknown' member.
+    columns:
+      - name: customer_sk
+        data_tests: [unique, not_null]
+
+  - name: dim_product
+    description: Products, SCD type 2, plus an 'unknown' member.
+    columns:
+      - name: product_sk
+        data_tests: [unique, not_null]
+
+  - name: dim_store
+    description: Stores, current attributes, plus an 'unknown' member.
+    columns:
+      - name: store_sk
+        data_tests: [unique, not_null]
+
+  - name: fct_sales
+    description: One row per order line, keyed to the dimension versions valid at order time.
+    columns:
+      - name: order_item_id
+        data_tests: [unique, not_null]
+      - name: date_key
+        data_tests:
+          - relationships:
+              arguments: {to: ref('dim_date'), field: date_key}
+      - name: customer_sk
+        data_tests:
+          - relationships:
+              arguments: {to: ref('dim_customer'), field: customer_sk}
+      - name: product_sk
+        data_tests:
+          - relationships:
+              arguments: {to: ref('dim_product'), field: product_sk}
+      - name: store_sk
+        data_tests:
+          - relationships:
+              arguments: {to: ref('dim_store'), field: store_sk}
+
+  - name: fct_orders
+    description: One row per order with amounts, outcome and hours to deliver.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: customer_sk
+        data_tests:
+          - relationships:
+              arguments: {to: ref('dim_customer'), field: customer_sk}
+      - name: store_sk
+        data_tests:
+          - relationships:
+              arguments: {to: ref('dim_store'), field: store_sk}
+
+  - name: agg_daily_store_sales
+    description: Daily orders, items and revenue per store (cancelled orders excluded from revenue).

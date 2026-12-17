@@ -1,0 +1,16 @@
+# Tooling configuration only: the project is deployed as containers, not as a Python package.
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["transform/target", "logs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["common", "shop", "app", "conftest"]
+
+[tool.pytest.ini_options]
+# anyio ships a pytest plugin in the Airflow image that triggers a pytest deprecation warning
+addopts = "-p no:anyio"
+testpaths = ["tests"]

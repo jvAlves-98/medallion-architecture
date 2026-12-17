@@ -1,0 +1,3 @@
+# Installed into Airflow's own environment: imported inside tasks (never at DAG top level).
+dlt[s3,parquet,sql_database]==1.33.0
+duckdb==2.0.1

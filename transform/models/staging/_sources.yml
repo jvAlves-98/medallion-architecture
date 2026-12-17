@@ -1,0 +1,32 @@
+version: 2
+
+# Bronze is read in place: Parquet files written by dlt, partitioned by load_date.
+# union_by_name tolerates schema drift between loads (new columns appear as NULL in old files).
+sources:
+  - name: shop_api
+    description: Orders from the shop REST API, as landed by dlt (append-only).
+    meta:
+      external_location: >-
+        read_parquet('s3://bronze/{{ env_var('LAKEHOUSE_ENV') }}/shop_api/{name}/*/*.parquet',
+        hive_partitioning = true, union_by_name = true)
+    tables:
+      - name: orders
+        loaded_at_field: updated_at
+        freshness:
+          warn_after: {count: 6, period: hour}
+          error_after: {count: 24, period: hour}
+      - name: orders__items
+        description: Order lines; `_dlt_parent_id` points to `orders._dlt_id`.
+      - name: orders__status_history
+        description: Status changes; `_dlt_parent_id` points to `orders._dlt_id`.
+
+  - name: shop_db
+    description: Snapshots of changed rows from the shop OLTP database (append-only).
+    meta:
+      external_location: >-
+        read_parquet('s3://bronze/{{ env_var('LAKEHOUSE_ENV') }}/shop_db/{name}/*/*.parquet',
+        hive_partitioning = true, union_by_name = true)
+    tables:
+      - name: customers
+      - name: products
+      - name: stores

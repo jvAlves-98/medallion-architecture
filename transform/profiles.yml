@@ -1,0 +1,47 @@
+# DuckDB is only the compute engine (in memory): Bronze is read from object storage, Silver is
+# written as Iceberg through the REST catalog and Gold goes to Postgres. Nothing lives in DuckDB.
+# Credentials come from environment variables set by the Airflow task from its Connections.
+lakehouse:
+  target: "{{ env_var('LAKEHOUSE_ENV') }}"
+  outputs:
+    local: &duckdb
+      type: duckdb
+      path: ":memory:"
+      threads: 1
+      extensions: [httpfs, iceberg, postgres]
+      secrets:
+        - type: s3
+          name: bronze_storage
+          key_id: "{{ env_var('S3_ACCESS_KEY') }}"
+          secret: "{{ env_var('S3_SECRET_KEY') }}"
+          endpoint: "{{ env_var('S3_ENDPOINT') }}"
+          region: "{{ env_var('S3_REGION', 'local-01') }}"
+          url_style: path
+          use_ssl: false
+          scope: "s3://bronze"
+        # Gold warehouse: the ATTACH below picks this secret up, so no password is in a DSN.
+        - type: postgres
+          name: warehouse_db
+          host: "{{ env_var('WAREHOUSE_HOST') }}"
+          port: "{{ env_var('WAREHOUSE_PORT', '5432') }}"
+          database: "{{ env_var('WAREHOUSE_DB') }}"
+          user: "{{ env_var('WAREHOUSE_USER') }}"
+          password: "{{ env_var('WAREHOUSE_PASSWORD') }}"
+      attach:
+        - path: "{{ env_var('ICEBERG_WAREHOUSE', 'lakehouse') }}"
+          alias: lake
+          type: iceberg
+          options:
+            uri: "{{ env_var('ICEBERG_CATALOG_URI') }}"
+            authorization_type: none
+          capabilities:
+            supports_rename: false
+            supports_drop_cascade: false
+            supports_transactions: false
+        - path: ""
+          alias: warehouse
+          type: postgres
+          options:
+            secret: warehouse_db
+    dev: *duckdb
+    prod: *duckdb

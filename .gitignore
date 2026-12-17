@@ -1,0 +1,33 @@
+# secrets and local overrides
+.env
+.env.*
+!.env.example
+docker-compose.override.yml
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# airflow
+logs/
+
+# dbt / duckdb
+transform/target/
+transform/dbt_packages/
+transform/logs/
+*.duckdb
+*.duckdb.wal
+
+# dlt local state
+.dlt/secrets.toml
+_storage/
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

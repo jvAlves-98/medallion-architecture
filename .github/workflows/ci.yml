@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AIRFLOW_IMAGE: apache/airflow:3.3.0
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/ruff-action@v4
+        with:
+          version: "0.17.7"
+          args: check
+      - uses: astral-sh/ruff-action@v4
+        with:
+          version: "0.17.7"
+          args: format --check
+
+  # Runs on the stock Airflow image, without dlt/DuckDB/dbt: proves that DAG files import only
+  # Airflow at parse time and keep heavy libraries inside the tasks.
+  dags:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: DAG and shared-code tests
+        run: >-
+          docker run --rm -v "$PWD:/repo" -w /repo --entrypoint bash "$AIRFLOW_IMAGE"
+          -c "pip install -q pytest==9.2.0 && python -m pytest -q"
+
+  source-api:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: source_api
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: source_api/requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q tests
+
+  # The whole platform from a clean checkout: start every service, run Bronze -> Silver -> Gold
+  # (each dbt build runs its data tests), then check every dashboard card returns data.
+  end-to-end:
+    needs: [lint, dags, source-api]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      # --wait treats a finished one-shot container as a failure, so wait on the long-running
+      # services by name; their dependencies (bootstrap jobs included) are started first.
+      - name: Start the stack
+        run: >-
+          docker compose up -d --build --wait --wait-timeout 900
+          airflow-apiserver airflow-scheduler airflow-dag-processor airflow-triggerer
+          source-api lakekeeper metabase
+      - name: Bronze (both sources)
+        run: |
+          docker compose exec -T airflow-scheduler airflow dags test bronze_shop_api
+          docker compose exec -T airflow-scheduler airflow dags test bronze_shop_db
+      - name: Silver (dbt build on Iceberg)
+        run: docker compose exec -T airflow-scheduler airflow dags test silver_shop
+      - name: Gold (dbt build on Postgres)
+        run: docker compose exec -T airflow-scheduler airflow dags test gold_shop
+      - name: Incremental rerun (Bronze -> Silver -> Gold again)
+        run: |
+          docker compose exec -T airflow-scheduler airflow dags test bronze_shop_api
+          docker compose exec -T airflow-scheduler airflow dags test silver_shop
+          docker compose exec -T airflow-scheduler airflow dags test gold_shop
+      - name: Dashboard provisioning and smoke test
+        run: |
+          docker compose run --rm metabase-init
+          docker compose run --rm metabase-init python /provision/provision.py --check
+      - name: Service state and logs
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail 200
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

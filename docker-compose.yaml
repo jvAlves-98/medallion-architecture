@@ -1,0 +1,334 @@
+# Local medallion lakehouse: Bronze (object storage) -> Silver (Iceberg) -> Gold (Postgres).
+# Every credential has a development default so `docker compose up` works out of the box;
+# override them in a .env file (see .env.example) for anything beyond a local demo.
+
+x-lakekeeper-env: &lakekeeper-env
+  LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER_ENCRYPTION_KEY:-local-dev-only-encryption-key}
+  LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://${POSTGRES_USER:-lakehouse}:${POSTGRES_PASSWORD:-lakehouse}@postgres:5432/lakekeeper
+  LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://${POSTGRES_USER:-lakehouse}:${POSTGRES_PASSWORD:-lakehouse}@postgres:5432/lakekeeper
+  RUST_LOG: info
+
+x-airflow-common: &airflow-common
+  build:
+    context: ./docker/airflow
+  image: medallion-airflow:${AIRFLOW_VERSION:-3.3.0}
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-lakehouse}:${POSTGRES_PASSWORD:-lakehouse}@postgres:5432/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:-local-dev-only-jwt-secret}
+    AIRFLOW__API_AUTH__JWT_ISSUER: medallion
+    # Local demo: every visitor of the UI is an admin, no login screen.
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    # Connections and Variables come from the environment, never from code.
+    AIRFLOW_CONN_OBJECT_STORE: >-
+      {"conn_type": "aws", "login": "${S3_ACCESS_KEY:-lakehouse-admin}",
+       "password": "${S3_SECRET_KEY:-lakehouse-admin-secret}",
+       "extra": {"endpoint_url": "http://object-store:9000", "region_name": "local-01"}}
+    AIRFLOW_CONN_SHOP_DB: >-
+      {"conn_type": "postgres", "host": "postgres", "port": 5432, "schema": "shop",
+       "login": "${POSTGRES_USER:-lakehouse}", "password": "${POSTGRES_PASSWORD:-lakehouse}"}
+    AIRFLOW_CONN_WAREHOUSE_DB: >-
+      {"conn_type": "postgres", "host": "postgres", "port": 5432, "schema": "warehouse",
+       "login": "${POSTGRES_USER:-lakehouse}", "password": "${POSTGRES_PASSWORD:-lakehouse}"}
+    AIRFLOW_CONN_SHOP_API: '{"conn_type": "http", "host": "http://source-api:8000"}'
+    AIRFLOW_VAR_LAKEHOUSE_ENV: ${LAKEHOUSE_ENV:-local}
+    AIRFLOW_VAR_ICEBERG_CATALOG_URI: http://lakekeeper:8181/catalog
+    AIRFLOW_VAR_ICEBERG_WAREHOUSE: lakehouse
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./transform:/opt/airflow/transform
+    - airflow-logs:/opt/airflow/logs
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on: &airflow-depends-on
+    postgres:
+      condition: service_healthy
+
+services:
+  # ---------------------------------------------------------------- storage
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lakehouse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lakehouse}
+      BI_READER_USER: ${BI_READER_USER:-bi_reader}
+      BI_READER_PASSWORD: ${BI_READER_PASSWORD:-bi_reader}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres/init-databases.sh:/docker-entrypoint-initdb.d/10-init-databases.sh:ro
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lakehouse} -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # S3-compatible object storage (Silo, a maintained MinIO fork with built-in STS).
+  object-store:
+    image: pgsty/silo:RELEASE.2026-09-03T13-18-01Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-lakehouse-admin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-lakehouse-admin-secret}
+    volumes:
+      - object-store-data:/data
+    ports:
+      - "127.0.0.1:${S3_PORT:-9000}:9000"
+      - "127.0.0.1:${S3_CONSOLE_PORT:-9001}:9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 10s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  create-buckets:
+    image: pgsty/silo:RELEASE.2026-09-03T13-18-01Z
+    depends_on:
+      object-store:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        mc alias set local http://object-store:9000 "$$S3_ACCESS_KEY" "$$S3_SECRET_KEY" &&
+        mc mb --ignore-existing local/bronze &&
+        mc mb --ignore-existing local/lakehouse
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-lakehouse-admin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-lakehouse-admin-secret}
+    restart: "no"
+
+  # ---------------------------------------------------------------- iceberg catalog
+  lakekeeper-migrate:
+    image: quay.io/lakekeeper/catalog:${LAKEKEEPER_VERSION:-v0.15.3}
+    environment: *lakekeeper-env
+    command: ["migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:${LAKEKEEPER_VERSION:-v0.15.3}
+    environment: *lakekeeper-env
+    command: ["serve"]
+    ports:
+      - "127.0.0.1:${LAKEKEEPER_PORT:-8181}:8181"
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 5s
+      timeout: 10s
+      retries: 10
+      start_period: 5s
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+      create-buckets:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Bootstraps the catalog and registers the "lakehouse" warehouse; skips whatever already exists.
+  lakekeeper-init:
+    image: curlimages/curl:8.11.1
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-lakehouse-admin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-lakehouse-admin-secret}
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        set -e
+        api=http://lakekeeper:8181/management/v1
+        if curl -sf $$api/info | grep -q '"bootstrapped":true'; then
+          echo "catalog already bootstrapped"
+        else
+          curl -sf -X POST $$api/bootstrap -H 'Content-Type: application/json' \
+            --data '{"accept-terms-of-use": true}'
+          echo "catalog bootstrapped"
+        fi
+        if curl -sf $$api/warehouse | grep -q '"name":"lakehouse"'; then
+          echo "warehouse already exists"; exit 0
+        fi
+        code=$$(curl -s -o /tmp/out -w '%{http_code}' -X POST $$api/warehouse \
+          -H 'Content-Type: application/json' --data @- <<JSON
+        {
+          "warehouse-name": "lakehouse",
+          "project-id": "00000000-0000-0000-0000-000000000000",
+          "storage-profile": {
+            "type": "s3", "bucket": "lakehouse", "key-prefix": "silver",
+            "endpoint": "http://object-store:9000", "sts-endpoint": "http://object-store:9000",
+            "region": "local-01", "path-style-access": true, "flavor": "s3-compat", "sts-enabled": true
+          },
+          "storage-credential": {
+            "type": "s3", "credential-type": "access-key",
+            "access-key-id": "$$S3_ACCESS_KEY", "secret-access-key": "$$S3_SECRET_KEY"
+          }
+        }
+        JSON
+        )
+        echo "warehouse: $$code"; cat /tmp/out; echo
+        case $$code in 2*) ;; *) exit 1 ;; esac
+    restart: "no"
+
+  # ---------------------------------------------------------------- source systems
+  # REST API (orders) + OLTP database (stores, products, customers) with a live simulator.
+  source-api:
+    build:
+      context: ./source_api
+    image: medallion-source-api:dev
+    environment:
+      OLTP_DSN: postgresql://${POSTGRES_USER:-lakehouse}:${POSTGRES_PASSWORD:-lakehouse}@postgres:5432/shop
+      HISTORY_DAYS: ${SOURCE_HISTORY_DAYS:-60}
+      SIMULATION_INTERVAL_SECONDS: ${SOURCE_SIMULATION_INTERVAL_SECONDS:-300}
+    ports:
+      - "127.0.0.1:${SOURCE_API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- orchestration
+  airflow-init:
+    <<: *airflow-common
+    # One pool per external system caps how hard the lakehouse can hit it.
+    command:
+      - bash
+      - -c
+      - |
+        airflow db migrate &&
+        airflow pools set shop_api 1 "Shop REST API" &&
+        airflow pools set shop_db 1 "Shop OLTP database" &&
+        airflow pools set lakehouse_compute 1 "dbt/DuckDB runs writing to the lakehouse"
+    # Airflow starts only once storage and the Iceberg catalog are bootstrapped.
+    depends_on:
+      <<: *airflow-depends-on
+      lakekeeper-init:
+        condition: service_completed_successfully
+    restart: "no"
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    depends_on:
+      <<: *airflow-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    depends_on:
+      <<: *airflow-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type DagProcessorJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 15s
+      retries: 10
+      start_period: 30s
+    depends_on:
+      <<: *airflow-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type TriggererJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 15s
+      retries: 10
+      start_period: 30s
+    depends_on:
+      <<: *airflow-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- consumption
+  metabase:
+    image: metabase/metabase:${METABASE_VERSION:-v0.65.10.3}
+    environment:
+      MB_DB_TYPE: postgres
+      MB_DB_HOST: postgres
+      MB_DB_PORT: 5432
+      MB_DB_DBNAME: metabase
+      MB_DB_USER: ${POSTGRES_USER:-lakehouse}
+      MB_DB_PASS: ${POSTGRES_PASSWORD:-lakehouse}
+      MB_SITE_NAME: Medallion Lakehouse
+      MB_ANON_TRACKING_ENABLED: "false"
+      MB_CHECK_FOR_UPDATES: "false"
+      MB_LOAD_SAMPLE_CONTENT: "false"
+      JAVA_OPTS: -Xmx1g
+    ports:
+      - "127.0.0.1:${METABASE_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "-s", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Creates the admin user, registers the Gold warehouse (read-only role) and the sales
+  # dashboard through the Metabase API. Idempotent: an existing dashboard is left untouched.
+  metabase-init:
+    image: python:3.12-slim
+    command: ["python", "/provision/provision.py"]
+    volumes:
+      - ./infra/metabase:/provision:ro
+    environment:
+      MB_URL: http://metabase:3000
+      MB_ADMIN_EMAIL: ${METABASE_ADMIN_EMAIL:-admin@example.com}
+      MB_ADMIN_PASSWORD: ${METABASE_ADMIN_PASSWORD:-Lakehouse-admin-1}
+      WAREHOUSE_HOST: postgres
+      WAREHOUSE_PORT: 5432
+      WAREHOUSE_DB: warehouse
+      WAREHOUSE_USER: ${BI_READER_USER:-bi_reader}
+      WAREHOUSE_PASSWORD: ${BI_READER_PASSWORD:-bi_reader}
+    depends_on:
+      metabase:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  postgres-data:
+  object-store-data:
+  airflow-logs:

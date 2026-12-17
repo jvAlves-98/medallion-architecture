@@ -1,0 +1,85 @@
+version: 2
+
+models:
+  - name: orders
+    description: Current state of every order (one row per order), stored as Iceberg.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: customer_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: ref('customers'), field: customer_id}
+      - name: store_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: ref('stores'), field: store_id}
+      - name: status
+        data_tests:
+          - accepted_values:
+              arguments: {values: [placed, paid, shipped, delivered, cancelled]}
+      - name: channel
+        data_tests:
+          - accepted_values:
+              arguments: {values: [web, app, store]}
+      - name: net_amount
+        description: gross_amount - discount_amount, summed from the order lines.
+        data_tests: [not_null]
+
+  - name: order_items
+    description: Lines of each order's latest version.
+    columns:
+      - name: order_item_id
+        data_tests: [unique, not_null]
+      - name: order_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: ref('orders'), field: order_id}
+      - name: product_id
+        data_tests:
+          - relationships:
+              arguments: {to: ref('products'), field: product_id}
+      - name: quantity
+        data_tests: [not_null]
+
+  - name: order_status_history
+    description: Every status each order went through, with time spent in it.
+    columns:
+      - name: order_id
+        data_tests:
+          - relationships:
+              arguments: {to: ref('orders'), field: order_id}
+      - name: status
+        data_tests:
+          - accepted_values:
+              arguments: {values: [placed, paid, shipped, delivered, cancelled]}
+
+  - name: customers
+    description: Customer history, SCD type 2. Exactly one current row per customer.
+    columns:
+      - name: customer_sk
+        data_tests: [unique, not_null]
+      - name: customer_id
+        data_tests: [not_null]
+      - name: email
+        description: Lower-cased and trimmed; NULL when the source had none.
+      - name: segment
+        data_tests:
+          - accepted_values:
+              arguments: {values: [consumer, small_business, corporate]}
+
+  - name: products
+    description: Product history, SCD type 2 (list price changes).
+    columns:
+      - name: product_sk
+        data_tests: [unique, not_null]
+      - name: product_id
+        data_tests: [not_null]
+
+  - name: stores
+    columns:
+      - name: store_id
+        data_tests: [unique, not_null]
